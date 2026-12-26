@@ -11,29 +11,76 @@
     if (r.status !== 206 && r.status !== 200) { var e = new Error('HTTP ' + r.status); e.status = r.status; throw e; }
     return r.arrayBuffer();
   }
-  // 取流路线：先直连默认节点；有账号服务（hub）时，直连失败再让 hub 代取备用节点（hub 会补上 B 站 Referer）
+  // 取流路线。默认节点（akamai）手上没有的视频，每取一块新数据约等 1 秒；mirrorcosov 约 0.3 秒，但要 B 站 Referer，只能由 hub 代取。
+  // 所以有 hub 时先走它，再直连默认节点，最后让 hub 取其他的（2026-12-26 实测冷门视频头两块：默认 2.0 秒，mirrorcosov 经 hub 0.7 秒）
+  var FAST = /mirrorcosov/;
   function routesOf(stream) {
-    var hub = window.API && window.API.hub, urls = stream.urls || [stream.url], rs = [{ url: urls[0], hub: false }];
-    if (hub && hub.on) { urls.slice(1, 3).forEach(function (u) { rs.push({ url: u, hub: true }); }); rs.push({ url: urls[0], hub: true }); }
+    var hub = window.API && window.API.hub, on = hub && hub.on, urls = stream.urls || [stream.url], rs = [];
+    function viaHub(u) { if (on && !rs.some(function (r) { return r.hub && r.url === u; })) rs.push({ url: u, hub: true }); }
+    urls.filter(function (u) { return FAST.test(u); }).forEach(viaHub);
+    rs.push({ url: urls[0], hub: false });
+    urls.slice(1, 3).forEach(viaHub); viaHub(urls[0]);
     return rs;
   }
-  function fetchVia(r, a, b) {
+  function fetchVia(r, a, b, signal) {
     var hub = window.API.hub, range = 'bytes=' + a + '-' + b;
     return (r.hub
-      ? fetch(hub.base + '/hub/cdn?u=' + encodeURIComponent(r.url), { headers: { Range: range, 'X-Hub-Key': hub.key }, referrerPolicy: 'no-referrer' })
-      : fetch(r.url, { headers: { Range: range }, referrerPolicy: 'no-referrer' })).then(check);
+      ? fetch(hub.base + '/hub/cdn?u=' + encodeURIComponent(r.url), { headers: { Range: range, 'X-Hub-Key': hub.key }, referrerPolicy: 'no-referrer', signal: signal })
+      : fetch(r.url, { headers: { Range: range }, referrerPolicy: 'no-referrer', signal: signal })).then(function (r) {
+      if (r.status === 200) throw new Error('200 whole file');   // akamai 偶尔不理 Range，把整个文件（几十 MB）发过来：别等它下完
+      return check(r);
+    }).then(function (buf) {
+      // 0.4.11：先核对再喂解码器。MSE 追加过一次坏数据整个播放器就废了，只能重建，重建后又在同一段出事
+      if (buf.byteLength !== b - a + 1) throw new Error('len ' + buf.byteLength + '/' + (b - a + 1));
+      return buf;
+    });
   }
-  // 按路线顺序试，成功的路线记在 stream.good 里，后面的分片直接走它
-  function fetchAny(stream, a, b) {
+  // 数据开头 8 字节（box 大小 + 类型），诊断用
+  function head(buf) { var u = new Uint8Array(buf, 0, Math.min(8, buf.byteLength)), s = ''; for (var i = 0; i < u.length; i++) s += (u[i] < 16 ? '0' : '') + u[i].toString(16); return s; }
+  function boxType(buf) { if (buf.byteLength < 8) return ''; var u = new Uint8Array(buf, 4, 4); return String.fromCharCode(u[0], u[1], u[2], u[3]); }
+  // 按路线顺序试：失败就换下一条；wait 毫秒还没取完就同时开始下一条，谁先到用谁，其余的取消。成功的记在 stream.good 里，后面的分片先走它
+  // box：期望的第一个 box 类型（媒体段是 moof），不符就当这条线路失败、换下一条
+  function fetchAny(stream, a, b, box, wait) {
     if (!stream.routes) stream.routes = routesOf(stream);
     var rs = stream.routes, g = stream.good || 0, order = [g].concat(rs.map(function (_, i) { return i; }).filter(function (i) { return i !== g; }));
-    var p = Promise.reject(null);
-    order.forEach(function (i) {
-      p = p.catch(function (prev) {
-        return fetchVia(rs[i], a, b).then(function (buf) { if (stream.good !== i) U.diag('cdn.route', (rs[i].hub ? 'hub ' : 'direct ') + new URL(rs[i].url).host.slice(0, 30)); stream.good = i; return buf; });
-      });
+    return new Promise(function (res, rej) {
+      var n = 0, live = 0, done = false, timer = null, acs = [];
+      function next() {
+        if (done || n >= order.length) return;
+        var i = order[n++], ac = new AbortController(), name = (rs[i].hub ? 'hub ' : 'direct ') + new URL(rs[i].url).host.slice(0, 20);
+        live++; acs.push(ac); var kill = setTimeout(function () { ac.abort(); }, 8000);   // 一直没反应也要有个头
+        clearTimeout(timer); timer = setTimeout(next, wait || 6000);
+        fetchVia(rs[i], a, b, ac.signal).then(function (buf) {
+          clearTimeout(kill);
+          if (box && boxType(buf) !== box) throw new Error('box ' + head(buf));
+          if (done) return;
+          done = true; clearTimeout(timer); acs.forEach(function (x) { if (x !== ac) x.abort(); });
+          if (stream.good !== i) U.diag('cdn.route', name);
+          stream.good = i; res(buf);
+        }).catch(function (e) {
+          clearTimeout(kill); ac.abort();
+          if (done) return;
+          live--; U.diag('cdn.fail', name + ' ' + a + '-' + b + ' ' + (e && e.message));
+          if (n < order.length) next(); else if (!live) { clearTimeout(timer); rej(e || new Error('?')); }
+        });
+      }
+      next();
     });
-    return p;
+  }
+  // 起播：被 pause() / 新的加载打断（AbortError）不算播放失败；自动播放被拒才静音重试
+  function playSafe(v) {
+    return v.play().catch(function (e) {
+      if (e && e.name === 'AbortError') return;
+      v.muted = true; return v.play().catch(function (e2) { if (!(e2 && e2.name === 'AbortError')) throw e2; });
+    });
+  }
+  // 文件头（init + 索引，挨在一起，几 KB）一次取完：既试了线路，又省掉起播时再取两次的往返
+  function headOf(stream) {
+    var i = range(stream.initRange), x = range(stream.indexRange), a = Math.min(i[0], x[0]), b = Math.max(i[1], x[1]);
+    if (!stream.head) stream.head = fetchAny(stream, a, b, null, 1500).then(function (buf) {
+      return { init: buf.slice(i[0] - a, i[1] + 1 - a), index: buf.slice(x[0] - a, x[1] + 1 - a) };
+    }).catch(function (e) { stream.head = null; throw e; });
+    return stream.head;
   }
   function range(s) { var p = String(s).split('-'); return [Number(p[0]), Number(p[1])]; }
 
@@ -68,19 +115,13 @@
   function Track(kind, stream) {
     this.kind = kind; this.stream = stream; this.mime = stream.mime;
     this.init = null; this.segs = []; this.next = 0; this.needInit = true; this.busy = false; this.sb = null;
-    this.initRange = range(stream.initRange); this.indexRange = range(stream.indexRange);
   }
   Track.prototype.prepare = function () {
     var self = this;
-    return Promise.all([
-      fetchAny(this.stream, this.initRange[0], this.initRange[1]),
-      fetchAny(this.stream, this.indexRange[0], this.indexRange[1])
-    ]).then(function (r) { self.init = r[0]; self.segs = parseSidx(r[1], self.indexRange[0]); });
+    return headOf(this.stream).then(function (h) { self.init = h.init; self.segs = parseSidx(h.index, range(self.stream.indexRange)[0]); });
   };
-  Track.prototype.segAt = function (t) { // 包含时间 t 的分段下标
-    for (var i = 0; i < this.segs.length; i++) if (t < this.segs[i].e) return i;
-    return this.segs.length;
-  };
+  function segAt(segs, t) { for (var i = 0; i < segs.length; i++) if (t < segs[i].e) return i; return segs.length; }   // 包含时间 t 的分段下标
+  Track.prototype.segAt = function (t) { return segAt(this.segs, t); };
   Track.prototype.duration = function () { return this.segs.length ? this.segs[this.segs.length - 1].e : 0; };
 
   function Player(video, hooks) {
@@ -91,10 +132,11 @@
   // streams = { video:{url,mime,initRange,indexRange}, audio:{...} }；start = 起播秒数
   Player.prototype.load = function (streams, start) {
     var self = this;
-    this.tracks = [new Track('video', streams.video), new Track('audio', streams.audio)];
+    this.tracks = [new Track('video', streams.video)];
+    if (streams.audio) this.tracks.push(new Track('audio', streams.audio));   // 没有声音轨的视频也能放
     return Promise.all(this.tracks.map(function (t) { return t.prepare(); })).then(function () {
       if (self.dead) return;
-      self.duration = Math.max(self.tracks[0].duration(), self.tracks[1].duration());
+      self.duration = Math.max.apply(null, self.tracks.map(function (t) { return t.duration(); }));
       return self.open(start);
     });
   };
@@ -120,13 +162,15 @@
       self.timer = setInterval(function () { self.pump(); }, 250);
       self.pump();
       if (start > 0) v.currentTime = start;
-      return v.play().catch(function () { v.muted = true; return v.play(); });
+      // 不等 play() 完成：解码出错时它会一直挂着，让外面的「恢复中」卡住、后续视频错误被忽略
+      playSafe(v).catch(function (e) { U.diag('player.play', e && e.message); });
     });
   };
 
   // 缓冲循环：每 250ms 看一眼，前方缓冲不足就补下一个分段；太靠后的旧缓冲删掉省内存
   Player.prototype.pump = function () {
     if (this.dead || !this.ms || this.ms.readyState === 'closed') return;
+    if (this.v.error) return;   // 元素已报错：再追加只会失败，等外面的 error 事件去恢复
     var self = this, t = this.v.currentTime;
     this.tracks.forEach(function (tr) {
       var sb = tr.sb;
@@ -141,9 +185,10 @@
       if (tr.next >= tr.segs.length || ahead >= CFG.ahead) return;
       var seg = tr.segs[tr.next], idx = tr.next, gen = self.gen;
       tr.busy = true;
-      fetchAny(tr.stream, seg.off, seg.off + seg.size - 1).then(function (data) {
+      var pre = tr.stream.first; tr.stream.first = null;   // 提前取好的第一段，只用一次
+      (pre && pre.off === seg.off ? pre.data : fetchAny(tr.stream, seg.off, seg.off + seg.size - 1, 'moof', ahead < 5 ? 1500 : 0)).then(function (data) {
         if (self.dead || gen !== self.gen || tr.next !== idx) { if (gen === self.gen) tr.busy = false; return; } // 期间重建过，丢弃
-        return self.append(tr, data).then(function () { tr.next = idx + 1; tr.busy = false; self.fails = 0; });
+        return self.append(tr, data).catch(function (e) { e = e || new Error('append'); e.message += ' len=' + data.byteLength + ' head=' + head(data) + ' off=' + seg.off; throw e; }).then(function () { tr.next = idx + 1; tr.busy = false; self.fails = 0; });
       }).catch(function (e) {
         if (gen === self.gen) tr.busy = false;
         self.fails++; tr.retryAt = Date.now() + 1500;   // 失败后等 1.5 秒再试，别每 0.25 秒狂刷
@@ -197,8 +242,18 @@
     this.tracks = []; this.ms = null; this.url = null;
   };
 
+  // 提前取好从 at 秒开始的第一段（约 1 MB），起播时直接用
+  function preload(stream, at) {
+    return headOf(stream).then(function (h) {
+      var segs = parseSidx(h.index, range(stream.indexRange)[0]), g = segs[segAt(segs, at)];
+      if (!g) return;
+      stream.first = { off: g.off, data: fetchAny(stream, g.off, g.off + g.size - 1, 'moof', 1500) };
+      stream.first.data.catch(function () {});   // 失败了起播时会重取
+    });
+  }
+
   // 探测一个流地址是否可取（403 之类直接换下一个编码）
-  function probe(stream) { return fetchAny(stream, 0, 1023).then(function () { return true; }, function () { return false; }); }
+  function probe(stream) { return headOf(stream).then(function () { return true; }, function () { return false; }); }
 
 
   // ---------- 直播：HLS(fmp4) → MSE ----------
@@ -239,7 +294,7 @@
           // 从最近 3 个分段开始，贴近直播最新位置
           self.last = Math.max(pl.segs[0].seq - 1, pl.segs[pl.segs.length - 1].seq - 3);
           self.loop();
-          return v.play().catch(function () { v.muted = true; return v.play(); });
+          return playSafe(v);
         });
       });
     });
@@ -291,4 +346,6 @@
 
   window.DashPlayer = Player;
   window.DashProbe = probe;
+  window.DashPreload = preload;
+  window.DashFetch = fetchAny;   // 测试用
 })();

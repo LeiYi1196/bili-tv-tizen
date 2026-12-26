@@ -29,13 +29,14 @@
   function hubAccounts() { return hubGet('/hub/accounts').then(function (j) { return ok(j, 'accounts'); }); }
   function hubDelete(mid) { return hubGet('/hub/accounts/delete?mid=' + encodeURIComponent(mid), { method: 'POST' }).then(function (j) { return ok(j, 'delete'); }); }
 
-  function req(url, opt) {
+  // read：怎么读返回内容，默认按 JSON
+  function req(url, opt, read) {
     // 15 秒超时：电视网络偶尔会让请求一直挂着，不能让界面跟着卡死
     var ac = new AbortController(), t = setTimeout(function () { ac.abort(); }, 15000);
     var o = { credentials: CFG.credentials, referrerPolicy: 'no-referrer', signal: ac.signal, headers: hubHeaders() };
     for (var k in opt) o[k] = opt[k];
     if (opt && opt.headers) { var hh = hubHeaders(); for (var h in opt.headers) hh[h] = opt.headers[h]; o.headers = hh; }
-    return fetch(url, o).then(function (r) { return r.json(); }).then(function (j) { clearTimeout(t); return j; }, function (e) { clearTimeout(t); throw e; });
+    return fetch(url, o).then(read || function (r) { if (r.status === 412) throw new Error('B 站临时限制了请求，过一会儿再试'); return r.json(); }).then(function (j) { clearTimeout(t); return j; }, function (e) { clearTimeout(t); throw e; });
   }
 
   // ---------- WBI 签名 ----------
@@ -65,6 +66,8 @@
   }
   function ok(j, what) {
     if (!j || j.code !== 0) { var e = new Error(what + ' code=' + (j && j.code) + ' ' + (j && j.message)); e.code = j && j.code; throw e; }
+    // 风控：code=0，但 data 里只有 v_voucher（要求验证），没有真正的内容
+    if (j.data && j.data.v_voucher && Object.keys(j.data).length === 1) throw new Error('B 站临时限制了请求，过一会儿再试（' + what + '）');
     return j.data;
   }
 
@@ -115,8 +118,23 @@
       var d = ok(j, 'hot'); return (d.trending && d.trending.list || []).map(function (x) { return x.keyword; });
     }).catch(function () { return []; });
   }
+  // 5 分钟内同一个请求只发一次：详情页取过的，播放页直接用。失败的不留
+  var memo = {};
+  function once(key, fn) {
+    var now = Date.now();
+    Object.keys(memo).forEach(function (k) { if (now - memo[k].at > 300000) delete memo[k]; });
+    if (!memo[key]) {
+      var m = memo[key] = { at: now, p: fn() };
+      m.p.catch(function () { if (memo[key] === m) delete memo[key]; });
+    }
+    return memo[key].p;
+  }
   function view(bvid) {
-    return req(CFG.api + '/x/web-interface/view?bvid=' + bvid).then(function (j) { return ok(j, 'view'); });
+    return once('view/' + bvid, function () { return req(CFG.api + '/x/web-interface/view?bvid=' + bvid).then(function (j) { return ok(j, 'view'); }); });
+  }
+  // 播放信息：上次看到哪 + 有哪些字幕
+  function playInfo(bvid, cid) {
+    return once('info/' + bvid + '/' + cid, function () { return wbiGet('/x/player/wbi/v2', { bvid: bvid, cid: cid }).then(function (j) { return ok(j, 'info'); }); });
   }
 
   // ---------- 取流 ----------
@@ -124,7 +142,7 @@
     return wbiGet('/x/player/wbi/playurl', { bvid: bvid, cid: cid, qn: qn, fnval: 4048, fnver: 0, fourk: 1 }).then(function (j) { return ok(j, 'playurl'); });
   }
   function lastPlayTime(bvid, cid) {
-    return wbiGet('/x/player/wbi/v2', { bvid: bvid, cid: cid }).then(function (j) { return j.code === 0 ? (j.data.last_play_time || 0) / 1000 : 0; }).catch(function () { return 0; });
+    return playInfo(bvid, cid).then(function (d) { return (d.last_play_time || 0) / 1000; }).catch(function () { return 0; });
   }
   // 上报进度 → 手机上也能看到历史 / 续播。csrf 就是登录时拿到的 bili_jct。
   // kind: 1=播放中 2=暂停 4=结束。结果写进诊断（只记 code / message，不含令牌），方便远程排查“历史没同步”
@@ -135,6 +153,7 @@
   }
   var hbLast = 0;
   function heartbeat(bvid, cid, sec, kind, dur) {
+    delete memo['info/' + bvid + '/' + cid];   // 进度变了，下次重新问
     var a = auth() || {};   // 实测：接口只靠 Cookie 认证，没有 csrf 也能写进历史；有就带上
     return aidOf(bvid).then(function (aid) {
       var f = { bvid: bvid, cid: cid, played_time: Math.floor(sec), real_played_time: Math.floor(sec), realtime: Math.floor(sec),
@@ -261,15 +280,89 @@
 
   // ---------- 字幕（B 站自动生成的 AI 字幕也在这里）----------
   function subtitles(bvid, cid) {
-    return wbiGet('/x/player/wbi/v2', { bvid: bvid, cid: cid }).then(function (j) {
-      if (j.code !== 0) return [];
-      return ((j.data.subtitle && j.data.subtitle.subtitles) || []).map(function (x) {
+    return playInfo(bvid, cid).then(function (d) {
+      return ((d.subtitle && d.subtitle.subtitles) || []).map(function (x) {
         return { lan: x.lan, doc: x.lan_doc, url: String(x.subtitle_url).replace(/^\/\//, 'https://').replace(/^http:/, 'https:') };
       });
     }).catch(function () { return []; });
   }
   function subtitleBody(url) {
     return fetch(url, { referrerPolicy: 'no-referrer' }).then(function (r) { return r.json(); }).then(function (j) { return (j.body || []).sort(function (a, b) { return a.from - b.from; }); });
+  }
+
+  // ---------- 弹幕 ----------
+  // 每 6 分钟一包，内容是 protobuf：外层重复的字段 1 是一条弹幕，里面 2=出现时间(毫秒) 3=类型 5=颜色 7=文字 9=质量分(0-11)
+  function parseDanmaku(ab) {
+    var b = new Uint8Array(ab), o = 0, out = [], td = new TextDecoder();
+    function varint() { var r = 0, m = 1, x; do { x = b[o++]; r += (x & 127) * m; m *= 128; } while (x & 128); return r; }
+    function skip(wire) { if (wire === 0) varint(); else if (wire === 1) o += 8; else if (wire === 2) { var n = varint(); o += n; } else if (wire === 5) o += 4; else throw new Error('弹幕格式变了'); }
+    while (o < b.length) {
+      var tag = varint();
+      if (tag !== 10) { skip(tag & 7); continue; }
+      var len = varint(), end = o + len, d = { t: 0, mode: 1, color: 0xffffff, text: '', w: 0 };
+      while (o < end) {
+        var g = varint(), f = g >> 3;
+        if (g === 58) { var n = varint(); d.text = td.decode(b.subarray(o, o + n)); o += n; }
+        else if ((g & 7) !== 0) skip(g & 7);
+        else { var x = varint(); if (f === 2) d.t = x / 1000; else if (f === 3) d.mode = x; else if (f === 5) d.color = x; else if (f === 9) d.w = x; }
+      }
+      if (d.text && d.mode < 7) out.push(d);       // 7 以上是带脚本 / 定位的高级弹幕，不支持
+    }
+    return out;
+  }
+  function danmaku(cid, seg) {
+    return req(CFG.api + '/x/v2/dm/web/seg.so?type=1&oid=' + cid + '&segment_index=' + seg, null, function (r) {
+      if (r.status === 304) return new ArrayBuffer(0);   // 这一段没有弹幕
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.arrayBuffer();
+    }).then(parseDanmaku);
+  }
+
+  // ---------- 评论（只读）----------
+  function reply(x, up) {
+    var m = x.member || {}, c = x.content || {}, rc = x.reply_control || {};
+    return { id: x.rpid_str || String(x.rpid), name: m.uname || '', face: m.avatar, up: !!up && String(x.mid) === String(up), time: (rc.time_desc || '').replace('发布', ''),
+             like: x.like || 0, count: x.rcount || 0, msg: U.stripHtml(c.message).replace(/\n\s*\n/g, '\n'),   // 接口给的是转义过的文字；空行去掉，省地方
+              emote: c.emote || {}, pics: (c.pictures || []).map(function (p) { return { url: p.img_src, w: p.img_width, h: p.img_height }; }) };
+  }
+  // 两个接口返回同一种结构：root 为空 = 视频下面的评论，有 root = 那条评论下面的回复
+  function replies(aid, pn, newest, root) {
+    var q = '?type=1&oid=' + aid + '&pn=' + pn + '&ps=20' + (root ? '&root=' + root : '&sort=' + (newest ? 0 : 1));
+    return req(CFG.api + '/x/v2/reply' + (root ? '/reply' : '') + q).then(function (j) {
+      if (j && (j.code === 12002 || j.code === 12061)) throw new Error('UP 主关闭了评论区');
+      var d = ok(j, 'reply'), up = d.upper && d.upper.mid, count = (d.page && d.page.count) || 0;
+      var top = pn === 1 && !root ? (d.top_replies || []) : [], list = d.replies || [];
+      return {
+        items: top.map(function (x) { var r = reply(x, up); r.top = true; return r; }).concat(list.map(function (x) { return reply(x, up); })),
+        end: !list.length || pn * 20 >= count, pages: Math.ceil(count / 20),
+        limited: !root && pn === 1 && list.length <= 3 && count > 20      // 没登录时 B 站只给 3 条
+      };
+    });
+  }
+
+  // B 站的「热门」是推荐算法排的，不看赞数，也没有能按赞数排的接口，只能多取几页自己排：
+  // 打开时取 5 页（约 100 条），以后每交出 20 条再取 4 页，和还没显示的一起重新排。
+  // 不能一次取太多：2026-12-26 几分钟内发了一百多次评论请求，评论接口就把家里的网络限流了（412）
+  function repliesByLikes(aid) {
+    var buf = [], pn = 0, pages = 1, limited = false;
+    function first() {
+      return replies(aid, 1).then(function (p) { pn = 1; buf = p.items; limited = p.limited; pages = p.end || limited ? 1 : p.pages; });
+    }
+    function more() {
+      var jobs = [], fails = 0, err = null;
+      while (jobs.length < 4 && pn < pages) jobs.push(replies(aid, ++pn).then(function (p) { buf = buf.concat(p.items); if (p.end) pages = Math.min(pages, pn); }, function (e) { fails++; err = e; U.diag('reply.page', e && e.message); }));
+      return Promise.all(jobs).then(function () {
+        if (!fails || fails < jobs.length) return;      // 个别页失败就少几条
+        pn -= fails; if (!buf.length) throw err;        // 全失败：手上还有就先放手上的，下次再取这几页
+      });
+    }
+    function rank(c) { return c.top ? 1e12 : c.like; }  // 置顶的永远第一
+    return function () {
+      return (pn ? Promise.resolve() : first()).then(more).then(function () {
+        buf.sort(function (a, b) { return rank(b) - rank(a); });
+        return { items: buf.splice(0, 20), end: pn >= pages && !buf.length, limited: limited };
+      });
+    };
   }
 
   // ---------- 番剧 / 影视（PGC）----------
@@ -326,7 +419,7 @@
     recommend: recommend, popular: popular, history: history, search: search, hotwords: hotwords, view: view,
     playurl: playurl, lastPlayTime: lastPlayTime, heartbeat: heartbeat,
     dynamics: dynamics, favFolders: favFolders, favItems: favItems, favCreate: favCreate, favEdit: favEdit, favDelete: favDelete, favDeal: favDeal, upCard: upCard, upVideos: upVideos, liveRecommend: liveRecommend, liveFollowing: liveFollowing, liveStream: liveStream,
-    subtitles: subtitles, subtitleBody: subtitleBody, pgcSeason: pgcSeason, playData: playData,
+    subtitles: subtitles, subtitleBody: subtitleBody, danmaku: danmaku, replies: replies, repliesByLikes: repliesByLikes, pgcSeason: pgcSeason, playData: playData,
     hub: hub, useHub: useHub, useDirect: useDirect, setAcct: setAcct, hubProbe: hubProbe, hubAccounts: hubAccounts, hubDelete: hubDelete,
     auth: auth, setAuth: setAuth, warmup: warmup, me: me, meStrict: meStrict, qrGenerate: qrGenerate, qrPoll: qrPoll, devSession: devSession
   };

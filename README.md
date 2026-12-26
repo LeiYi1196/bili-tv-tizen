@@ -1,11 +1,12 @@
 # Bili TV
 
 Unofficial bilibili client for Samsung Tizen TVs (remote-control UI, plain JS, no framework).
-Tested on a Samsung The Frame (QE55LS03FA, Tizen 6.x/7). Not affiliated with or endorsed by bilibili or Samsung.
+Tested on a Samsung The Frame (QE55LS03FA, Tizen 9.0); declared minimum is Tizen 6.0, other TVs are untested. Not affiliated with or endorsed by bilibili or Samsung.
 
 ## Features
-Recommended / popular / history feeds, search, video details (multi-part), MSE playback (HEVC → H.264 → AV1, quality selectable),
-progress sync, QR-code login (optional), voice search.
+Recommended / popular / live / history feeds, search, video details (multi-part), on-screen comments (danmaku), video comments,
+MSE playback (HEVC → H.264 → AV1, quality and speed selectable), subtitles, progress sync, QR-code login (optional). Interface is in Chinese.
+Voice search (`app/js/voice.js`) needs a separate helper service running on the TV, which is not included; without it the app works normally.
 
 ## Install
 Use [Apps2Samsung](https://apps2samsung.com/): add this repository's GitHub release (`.wgt`) under Settings > Installing > Your sources,
@@ -17,7 +18,7 @@ D-pad = move, OK = select, Back = exit. Player: left/right ±10 s, up = quality 
 ## Development
 ```
 node --test test/bili.test.mjs        # no dependencies, no browser
-node dev/proxy.mjs &                  # local proxy; needs a throwaway account cookie in dev/.cookie
+node dev/proxy.mjs &                  # local proxy; needs a throwaway account cookie in probe/.cookie
 (cd app && python3 -m http.server 8099 --bind 127.0.0.1 &)
 # open http://127.0.0.1:8099/index.html?dev=1&diag=0
 ```

@@ -12,7 +12,7 @@ export function load({ fetchImpl, search = '' } = {}) {
   const calls = [];
   const ctx = {
     console, URL, URLSearchParams, Promise, setTimeout, clearTimeout, setInterval, clearInterval,
-    AbortController, DataView, ArrayBuffer, Uint8Array, Math, Date, JSON, Object, Array, String, Number, Error,
+    AbortController, DataView, ArrayBuffer, Uint8Array, TextDecoder, Math, Date, JSON, Object, Array, String, Number, Error,
     location: { search },
     localStorage: { getItem: () => null, setItem() {} },
     document: {},
@@ -20,8 +20,8 @@ export function load({ fetchImpl, search = '' } = {}) {
   };
   ctx.window = ctx; ctx.self = ctx;
   vm.createContext(ctx);
-  // 顺序同 index.html：md5 → config → util → api → player
-  for (const f of ['md5.min.js', 'config.js', 'util.js', 'api.js', 'player.js']) {
+  // 顺序同 index.html：md5 → config → util → api → player → danmaku
+  for (const f of ['md5.min.js', 'config.js', 'util.js', 'api.js', 'player.js', 'danmaku.js']) {
     vm.runInContext(fs.readFileSync(path.join(JS, f), 'utf8'), ctx, { filename: f });
   }
   return { w: ctx, calls };
